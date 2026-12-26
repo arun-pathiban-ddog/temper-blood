@@ -1,8 +1,8 @@
 namespace temper_serve
 
 /// End-to-end Database -> Branch -> Checkpoint control-plane spec exercising all 4 cross-record primitives.
-const TENSORPG: str = r#"
-@temper.app(name: "tensorpg", roles: ["owner"])
+const DB_PLANE: str = r#"
+@temper.app(name: "dbplane", roles: ["owner"])
 @temper.statement("permit role(owner) on app propose")
 @temper.statement("permit role(owner) on app deploy")
 @temper.statement("permit role(owner) on Database moves [create, begin_delete]")
@@ -143,7 +143,7 @@ impl Checkpoint {
 "#
 
 priv fn tp_place(record: str, id: str) -> Place {
-    Place { app: "tensorpg", record: record.clone(), id: id.clone() }
+    Place { app: "dbplane", record: record.clone(), id: id.clone() }
 }
 
 test "Database -> Branch -> Checkpoint HTTP workflow exercises spawn, unique 409, FOR SHARE/UPDATE, fan-out, and $events" {
@@ -151,10 +151,10 @@ test "Database -> Branch -> Checkpoint HTTP workflow exercises spawn, unique 409
         set_clock()
         let a = engine("a")?
         defer Engine.close(move a)
-        assert a.admit(TENSORPG).status == 200
+        assert a.admit(DB_PLANE).status == 200
 
         // OpenAPI exposes x-temper-unique for Branch and Database
-        let oapi = ask_plain(mut a, 200, "GET /apps/tensorpg/openapi.json", "X-Caller-Person: ann\r\nX-Caller-Role: owner")
+        let oapi = ask_plain(mut a, 200, "GET /apps/dbplane/openapi.json", "X-Caller-Person: ann\r\nX-Caller-Role: owner")
         assert has(oapi, ["\"x-temper-unique\":[[\"db\",\"name\"]]", "\"x-temper-unique\":[[\"slug\"]]"])
 
         // 1. Create Database "db1" -> atomically spawns Branch "db1-main"
@@ -196,9 +196,9 @@ test "Database -> Branch -> Checkpoint HTTP workflow exercises spawn, unique 409
 
         // 7. Verify $events feed recorded changes for Database, all Branches (including spawned main!), and Checkpoint
         let hdr = "X-Caller-Person: ann\r\nX-Caller-Role: owner"
-        let db_ev = ask_plain(mut a, 200, "GET /apps/tensorpg/tdata/$$events?set=Database", hdr)
-        let br_ev = ask_plain(mut a, 200, "GET /apps/tensorpg/tdata/$$events?set=Branch", hdr)
-        let cp_ev = ask_plain(mut a, 200, "GET /apps/tensorpg/tdata/$$events?set=Checkpoint", hdr)
+        let db_ev = ask_plain(mut a, 200, "GET /apps/dbplane/tdata/$$events?set=Database", hdr)
+        let br_ev = ask_plain(mut a, 200, "GET /apps/dbplane/tdata/$$events?set=Branch", hdr)
+        let cp_ev = ask_plain(mut a, 200, "GET /apps/dbplane/tdata/$$events?set=Checkpoint", hdr)
         assert has(db_ev, ["\"id\":\"db1\""])
         assert has(br_ev, ["\"id\":\"db1-main\"", "\"id\":\"b-feat1\"", "\"id\":\"b-feat2\""])
         assert has(cp_ev, ["\"id\":\"cp1\""])

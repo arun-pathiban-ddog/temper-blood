@@ -445,19 +445,20 @@ priv fn turned_away(pool: temper_ir.ExprPool, mv: temper_ir.MoveIr, ctx: temper_
 priv fn mended(
     app: temper_ir.AppIr, rec: temper_ir.RecordIr, mv: temper_ir.MoveIr, plan: MovePlan, old: Before,
     ctx: temper_ir.Ctx, from: Vec<temper_ir.FieldVal>, keep: Option<u64>, mut cost: Cost,
+    entity_params: Vec<temper_step.ParamRow> = [],
 ) -> Option<Vec<temper_ir.FieldVal>> {
     let input = from.clone()
-    let failing = fails_at(app, plan, old, ctx, input, mut cost)
+    let failing = fails_at(app, plan, old, ctx, input, mut cost, entity_params)
     loop {
         let .Some(at) = failing else { return .Some(input) }
         let better: Option<u64> = .Some(at)
         for i in plan.cond_inputs[at] {
             if keep == Option.Some(i) { continue }
             let was = input[i].value.clone()
-            for v in candidates(rec, old.state, mv.inputs[i].ty, plan.domains[i]) {
+            for v in candidates(app, rec, old.state, mv.inputs[i].ty, plan.domains[i], entity_params) {
                 if v == was { continue }
                 input[i].value = v.clone()
-                better = fails_at(app, plan, old, ctx, input, mut cost)
+                better = fails_at(app, plan, old, ctx, input, mut cost, entity_params)
                 if better.is_none() || (better ?? 0) > at { break }
                 better = .Some(at)
             }
@@ -469,20 +470,35 @@ priv fn mended(
     }
 }
 
-priv fn fails_at(app: temper_ir.AppIr, plan: MovePlan, old: Before, ctx: temper_ir.Ctx, input: Vec<temper_ir.FieldVal>, mut cost: Cost) -> Option<u64> {
+priv fn fails_at(
+    app: temper_ir.AppIr, plan: MovePlan, old: Before, ctx: temper_ir.Ctx, input: Vec<temper_ir.FieldVal>,
+    mut cost: Cost, entity_params: Vec<temper_step.ParamRow> = [],
+) -> Option<u64> {
     cost.tries += 1
     let row = old.state.row.clone()
-    let env = temper_step.EvalEnv { row: match row { .Some(r) => .Some(r), .None => .None }, inputs: input, ctx: .Some(ctx), children: .Some(old.tables) }
+    let env = temper_step.EvalEnv {
+        row: match row { .Some(r) => .Some(r), .None => .None },
+        inputs: input,
+        ctx: .Some(ctx),
+        children: .Some(old.tables),
+        entity_params: if entity_params.is_empty() { .None } else { .Some(entity_params) },
+    }
     temper_step.first_failing(app.exprs, plan.conds, env, mut cost.steps)
 }
 
-/// The values to try for an input of type `ty`: those of its domain, and what the record holds of the
-/// same type, since a guard may ask that they agree. It may also ask for one of the records kept under this one,
-/// by its id or by its name there.
+/// The values to try for an input of type `ty`: those of its domain, and what the record (or any entity
+/// parameter) holds of the same type, since a guard may ask that they agree. It may also ask for one of
+/// the records kept under this one, by its id or by its name there.
 priv fn candidates(
-    rec: temper_ir.RecordIr, old: State, ty: temper_ir.FieldType, domain: Vec<temper_ir.Value>,
+    app: temper_ir.AppIr, rec: temper_ir.RecordIr, old: State, ty: temper_ir.FieldType, domain: Vec<temper_ir.Value>,
+    entity_params: Vec<temper_step.ParamRow> = [],
 ) -> Vec<temper_ir.Value> {
     let out = domain.clone()
+    for ep in entity_params {
+        if app.find_record(ep.record) is .Some(trec) {
+            for f in trec.fields { if f.ty == ty && ep.row.get(f.name) is .Some(v) { add_value(mut out, v.to_owned()) } }
+        }
+    }
     let .Some(r) = old.row else { return out }
     for f in rec.fields { if f.ty == ty && r.get(f.name) is .Some(v) { add_value(mut out, v.to_owned()) } }
     for c in old.children {

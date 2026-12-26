@@ -332,6 +332,37 @@ priv fn param_obligation(
     }
 }
 
+/// Encodes the status expression of a spawned record, including `.MakeSum { tag, .. }` emitted by struct literals.
+priv fn encode_spawn_status(
+    app: temper_ir.AppIr,
+    host: temper_ir.RecordIr,
+    target_rec: temper_ir.RecordIr,
+    scope: Scope,
+    expr: temper_ir.ExprId,
+    mut s: Script,
+) -> str fails { SmtEncodeError } {
+    match app.exprs.node(expr) {
+        .MakeSum { tag, payload: .None, .. } => "${status_tag(target_rec, tag)?}",
+        .Lit(.VStatus(name)) | .Lit(.VStr(name)) => "${status_tag(target_rec, name)?}",
+        .RecordStatusLit { status: name, .. } => "${status_tag(target_rec, name)?}",
+        .Once { expr: inner, .. } => encode_spawn_status(app, host, target_rec, scope, inner, mut s)?,
+        .If { cond, then_e, else_e } => {
+            let c = encode_condition(app, host, scope, cond, mut s)?
+            let t = encode_spawn_status(app, host, target_rec, scope, then_e, mut s)?
+            let e = encode_spawn_status(app, host, target_rec, scope, else_e, mut s)?
+            choose(c, t, e)
+        },
+        _ => {
+            let t = encode_expr(app, host, scope, expr, mut s)?
+            if !(t.kind is .Plain(.Status)) {
+                fail .Malformed("spawned `${target_rec.name}` status has type ${t.kind.word()}")
+            }
+            s.assert(t.ok)
+            t.val.clone()
+        },
+    }
+}
+
 /// Whether spawning `target_rec` in `host.mv` can break invariant `rule`.
 priv fn spawn_obligation(
     app: temper_ir.AppIr,
@@ -375,10 +406,8 @@ priv fn spawn_obligation(
     if app.exprs.node(sw.row) is .MakeRecord(parts) {
         for part in parts {
             if part.field == target_rec.status_field || part.field == "status" {
-                match move (try encode_expr(app, host, scope, part.expr, mut s)) {
-                    .Ok(t) => {
-                        if t.kind is .Plain(.Status) { s.assert(t.ok); status = t.val.clone() }
-                    },
+                match move (try encode_spawn_status(app, host, target_rec, scope, part.expr, mut s)) {
+                    .Ok(st) => { status = st },
                     .Err(.Unsupported(what)) => s.leave_out(what),
                     .Err(e) => fail e.clone(),
                 }

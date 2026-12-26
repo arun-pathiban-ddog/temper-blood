@@ -230,6 +230,7 @@ priv fn expand(
         let plan = plans[m]
         let tables = tables_of(app, mv, old)
         let from = Before { state: old, tables }
+        let mixes: Vec<Vec<temper_step.ParamRow>> = if mv.entity_params.is_empty() { [[]] } else { param_row_mixes(app, mv) }
         for c in 0..plan.callers.len() {
             let .Some(ctx) = caller_at(plan, c, old.now_ms) else { continue }
             let arrival = Arrival { from: at, move_at: m, caller_at: c, input_at: 0 }
@@ -237,31 +238,39 @@ priv fn expand(
                 let .Some(known) = real else { continue }
                 if !(ctx.cause is .ByMessage) { continue }
                 for given in known.messages.get_cloned("${rec.name}.${mv.name}") ?? [] {
-                    make(app, rec, plans, config, from, Arrival { input_at: plan.inputs.len(), ..arrival }, ctx, given, real, mut w, mut sent)?
+                    for ep_rows in mixes {
+                        make_with_params(app, rec, plans, config, from, Arrival { input_at: plan.inputs.len(), ..arrival }, ctx, given, ep_rows, real, mut w, mut sent)?
+                    }
                 }
                 continue
             }
             // Where the plan holds every mix there is, or its first one goes through, its own are tried.
-            let open = !plan.sampled || !mv.entity_params.is_empty() || fails_at(app, plan, from, ctx, plan.inputs[0], mut w.cost).is_none()
+            let open = !plan.sampled || mixes.any({ ep => fails_at(app, plan, from, ctx, plan.inputs[0], mut w.cost, ep).is_none() })
             if open {
                 for i in 0..plan.inputs.len() {
-                    make(app, rec, plans, config, from, Arrival { input_at: i, ..arrival }, ctx, plan.inputs[i], real, mut w, mut sent)?
+                    for ep_rows in mixes {
+                        make_with_params(app, rec, plans, config, from, Arrival { input_at: i, ..arrival }, ctx, plan.inputs[i], ep_rows, real, mut w, mut sent)?
+                    }
                 }
             }
             if !plan.sampled { continue }
             let of = w.seed_turns[m]
             w.seed_turns[m] += 1
             let seed = seed_of(plan, w.seeds[m], of)
-            let .Some(base) = mended(app, rec, mv, plan, from, ctx, seed, .None, mut w.cost) else { continue }
             let past = plan.inputs.len()
-            if !open { make(app, rec, plans, config, from, Arrival { input_at: past, ..arrival }, ctx, base, real, mut w, mut sent)? }
-            for _ in 0..std.num.min(CHANGES_PER_TURN, plan.changes.len()) {
-                let (i, v) = plan.changes[w.turns[m] % plan.changes.len()]
-                w.turns[m] += 1
-                let input = base.clone()
-                input[i].value = plan.domains[i][v].clone()
-                let .Some(whole) = mended(app, rec, mv, plan, from, ctx, input, .Some(i), mut w.cost) else { continue }
-                make(app, rec, plans, config, from, Arrival { input_at: past, ..arrival }, ctx, whole, real, mut w, mut sent)?
+            for ep_rows in mixes {
+                let .Some(base) = mended(app, rec, mv, plan, from, ctx, seed, .None, mut w.cost, ep_rows) else { continue }
+                if !open {
+                    make_with_params(app, rec, plans, config, from, Arrival { input_at: past, ..arrival }, ctx, base, ep_rows, real, mut w, mut sent)?
+                }
+                for _ in 0..std.num.min(CHANGES_PER_TURN, plan.changes.len()) {
+                    let (i, v) = plan.changes[w.turns[m] % plan.changes.len()]
+                    w.turns[m] += 1
+                    let input = base.clone()
+                    input[i].value = plan.domains[i][v].clone()
+                    let .Some(whole) = mended(app, rec, mv, plan, from, ctx, input, .Some(i), mut w.cost, ep_rows) else { continue }
+                    make_with_params(app, rec, plans, config, from, Arrival { input_at: past, ..arrival }, ctx, whole, ep_rows, real, mut w, mut sent)?
+                }
             }
         }
     }
@@ -271,21 +280,6 @@ priv fn expand(
 /// stands in until there is one.
 priv fn seed_of(plan: MovePlan, seeds: Vec<Seed>, turn: u64) -> Vec<temper_ir.FieldVal> {
     if seeds.is_empty() { plan.inputs[0].clone() } else { seeds[turn % seeds.len()].input.clone() }
-}
-
-/// Makes one move from `from`, and keeps the state it leads to if it is new.
-priv fn make(
-    app: temper_ir.AppIr, rec: temper_ir.RecordIr, plans: Vec<MovePlan>, config: AdmitConfig, from: Before,
-    move arrival: Arrival, ctx: temper_ir.Ctx, input: Vec<temper_ir.FieldVal>, real: Option<Real>, mut w: Walk, mut sent: Vec<Sent>,
-) fails { AdmitError } {
-    let mv = rec.moves[arrival.move_at]
-    if mv.entity_params.is_empty() {
-        make_with_params(app, rec, plans, config, from, arrival, ctx, input, [], real, mut w, mut sent)?
-        return
-    }
-    for ep_rows in param_row_mixes(app, mv) {
-        make_with_params(app, rec, plans, config, from, arrival.clone(), ctx, input, ep_rows, real, mut w, mut sent)?
-    }
 }
 
 /// Sample valid rows for each entity parameter of `mv` so BFS explores cross-record guards and mutations.
@@ -298,32 +292,135 @@ priv fn param_row_mixes(app: temper_ir.AppIr, mv: temper_ir.MoveIr) -> Vec<Vec<t
         let next: Vec<Vec<temper_step.ParamRow>> = []
         for m in mixes {
             for c in cands {
-                if next.len() >= 12 { break }
+                if next.len() >= 24 { break }
                 let row = m.clone()
                 row.push(c.clone())
                 next.push(row)
             }
-            if next.len() >= 12 { break }
+            if next.len() >= 24 { break }
         }
         mixes = next
     }
     mixes
 }
 
+/// Derives representative integer seeds (`min`, `min + 1`, `max` when bounded) for `field_name`
+/// from the record's invariants (including auto-generated `where lo..=hi` range bounds).
+priv fn field_int_seeds(app: temper_ir.AppIr, trec: temper_ir.RecordIr, field_name: str) -> Vec<i64> {
+    let lo: Option<i64> = .None
+    let hi: Option<i64> = .None
+    let extra: Vec<i64> = []
+    for r in rules_of(app, trec) {
+        if !(r.kind is .Invariant) { continue }
+        // First collect unconditional top-level conjunct bounds (e.g. `field >= 100 && field <= 1000`).
+        let todo: Vec<temper_ir.ExprId> = [r.expr]
+        while todo.try_pop() is .Some(at) {
+            match app.exprs.node(at) {
+                .Binary { op: .And, left, right } => { todo.push(right); todo.push(left) },
+                .Once { expr, .. } => todo.push(expr),
+                .Binary { op, left, right } => {
+                    let (field_on_left, bound): (bool, Option<i64>) = match (app.exprs.node(left), app.exprs.node(right)) {
+                        (.RowField(fnm), .Lit(.VInt(n))) if fnm == field_name => (true, .Some(n)),
+                        (.Lit(.VInt(n)), .RowField(fnm)) if fnm == field_name => (false, .Some(n)),
+                        _ => (false, .None),
+                    }
+                    let .Some(n) = bound else { continue }
+                    match (op, field_on_left) {
+                        (.Ge, true) | (.Le, false) => { lo = match lo { .Some(a) => .Some(std.num.max(a, n)), .None => .Some(n) } },
+                        (.Gt, true) | (.Lt, false) => {
+                            let m = n.saturating_add(1)
+                            lo = match lo { .Some(a) => .Some(std.num.max(a, m)), .None => .Some(m) }
+                        },
+                        (.Le, true) | (.Ge, false) => { hi = match hi { .Some(b) => .Some(std.num.min(b, n)), .None => .Some(n) } },
+                        (.Lt, true) | (.Gt, false) => {
+                            let m = n.saturating_sub(1)
+                            hi = match hi { .Some(b) => .Some(std.num.min(b, m)), .None => .Some(m) }
+                        },
+                        (.Eq, _) => {
+                            lo = match lo { .Some(a) => .Some(std.num.max(a, n)), .None => .Some(n) }
+                            hi = match hi { .Some(b) => .Some(std.num.min(b, n)), .None => .Some(n) }
+                        },
+                        _ => {},
+                    }
+                },
+                _ => {},
+            }
+        }
+        // Also collect integer literals compared against `field_name` inside conditional invariants.
+        let reads = no_reads()
+        add_reads(app.exprs, r.expr, mut reads)
+        for at in reads.seen.items_view() {
+            let .Binary { op, left, right } = app.exprs.node(at) else { continue }
+            let (field_on_left, bound): (bool, Option<i64>) = match (app.exprs.node(left), app.exprs.node(right)) {
+                (.RowField(fnm), .Lit(.VInt(n))) if fnm == field_name => (true, .Some(n)),
+                (.Lit(.VInt(n)), .RowField(fnm)) if fnm == field_name => (false, .Some(n)),
+                _ => (false, .None),
+            }
+            let .Some(n) = bound else { continue }
+            let cand: i64 = match (op, field_on_left) {
+                (.Gt, true) | (.Lt, false) => n.saturating_add(1),
+                (.Lt, true) | (.Gt, false) => n.saturating_sub(1),
+                _ => n,
+            }
+            if !extra.contains(cand) { extra.push(cand) }
+        }
+    }
+    let seeds: Vec<i64> = []
+    match (lo, hi) {
+        (.Some(a), .Some(b)) if a <= b => {
+            seeds.push(a)
+            if a < b { seeds.push(a.saturating_add(1)) }
+            if b > a.saturating_add(1) { seeds.push(b) }
+        },
+        (.Some(a), _) => {
+            seeds.push(a)
+            seeds.push(a.saturating_add(1))
+            seeds.push(a.saturating_add(2))
+        },
+        (.None, .Some(b)) => {
+            seeds.push(b)
+            seeds.push(b.saturating_sub(1))
+            seeds.push(b.saturating_sub(2))
+        },
+        (.None, .None) => {
+            seeds.push(0)
+            seeds.push(1)
+            seeds.push(2)
+        },
+    }
+    for v in extra {
+        if seeds.len() >= 5 { break }
+        if lo is .Some(a) && v < a { continue }
+        if hi is .Some(b) && v > b { continue }
+        if !seeds.contains(v) { seeds.push(v) }
+    }
+    seeds
+}
+
 priv fn sample_param_rows(app: temper_ir.AppIr, trec: temper_ir.RecordIr, param_name: str) -> Vec<temper_step.ParamRow> {
     let out: Vec<temper_step.ParamRow> = []
     let sample_id = "param_$param_name"
-    let int_seeds: Vec<i64> = [0, 1, 2]
+    let max_rows = std.num.max(6, trec.statuses.len() * 2)
     if trec.initial_row is .Some(init_row) {
         if temper_step.check_invariants(app, trec.name, init_row) is .Ok(b) && b.is_empty() {
             out.push(temper_step.ParamRow { param: param_name.clone(), record: trec.name.clone(), id: sample_id.clone(), row: init_row.clone() })
         }
     }
-    for st in trec.statuses {
-        for seed in int_seeds {
-            if out.len() >= 6 { return out }
+    let field_seeds: Vec<Vec<i64>> = [
+        if f.ty is .TInt | .TMillis | .TTime { field_int_seeds(app, trec, f.name) } else { [0, 1, 2] }
+        for f in trec.fields
+    ]
+    let rounds: u64 = 3
+    for s in field_seeds { if s.len() > rounds { rounds = s.len() } }
+    // Sample every status first before adding multiple value variations per status.
+    for k in 0..rounds {
+        for st in trec.statuses {
+            if out.len() >= max_rows { return out }
             let row = temper_ir.Row.new(st)
-            for f in trec.fields {
+            for j in 0..trec.fields.len() {
+                let f = trec.fields[j]
+                let seeds = field_seeds[j]
+                let seed = seeds[std.num.min(k, seeds.len() - 1)]
                 row.set(f.name, sample_val_for(f.ty, trec, seed))
             }
             if out.any({ p => p.row == row }) { continue }

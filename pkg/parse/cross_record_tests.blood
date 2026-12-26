@@ -1,7 +1,7 @@
 namespace temper_parse
 
 const CROSS_RECORD_SPEC: str = r#"
-@temper.app(name: "tensorpg", roles: ["owner"])
+@temper.app(name: "dbplane", roles: ["owner"])
 @temper.statement("permit role(owner) on app propose")
 @temper.statement("permit role(owner) on app deploy")
 @temper.statement("permit role(owner) on Database moves [create, begin_delete]")

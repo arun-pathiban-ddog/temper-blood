@@ -118,3 +118,212 @@ test "BFS and SMT reject unguarded mut entity parameter update that violates for
         assert proofs[0].verdict is .Counterexample { move_name, .. } && move_name == "Branch.delete(mut db)"
     }
 }
+
+
+const SPAWN_STATUS_INV_SPEC: str = r#"
+@temper.app(name: "spawn_status_inv", roles: ["owner"])
+@temper.statement("permit role(owner) on app propose")
+@temper.statement("permit role(owner) on app deploy")
+@temper.statement("permit role(owner) on Account moves [create]")
+@temper.statement("permit role(owner) on Worker moves [create, start]")
+@temper.statement("permit role(owner) on Account read *")
+@temper.statement("permit role(owner) on Worker read *")
+
+pub enum AccountStatus { Active }
+pub enum WorkerStatus { Idle, Running, Stopped }
+
+@derive(temper.Entity)
+pub struct Account {
+    pub status: AccountStatus,
+}
+
+@derive(temper.Entity)
+pub struct Worker {
+    pub status: WorkerStatus,
+    pub handle: String,
+}
+
+@derive(temper.Transitions)
+impl Account {
+    @temper.action
+    pub fn create() -> Account {
+        temper.spawn(Worker {
+            id: format("{}-w", self.id),
+            status: WorkerStatus.Idle,
+            handle: "",
+        })
+        Account { status: AccountStatus.Active }
+    }
+}
+
+@derive(temper.Transitions)
+impl Worker {
+    @temper.invariant(name: "running_has_handle", message: "Running workers must have a non-empty handle.")
+    pub fn inv_running_has_handle(self) -> bool {
+        self.status != WorkerStatus.Running || self.handle != ""
+    }
+
+    @temper.action
+    pub fn create() -> Worker {
+        Worker { status: WorkerStatus.Idle, handle: "" }
+    }
+
+    @temper.action
+    pub fn start(mut self, handle: String) {
+        if self.status != WorkerStatus.Idle {
+            fail "Worker must be idle."
+        }
+        if handle == "" {
+            fail "Handle is required."
+        }
+        self.status = WorkerStatus.Running
+        self.handle = handle
+    }
+}
+"#
+
+const MULTI_PARAM_BOUNDED_SPEC: str = r#"
+@temper.app(name: "bounded_multi", roles: ["owner"])
+@temper.statement("permit role(owner) on app propose")
+@temper.statement("permit role(owner) on app deploy")
+@temper.statement("permit role(owner) on Pool moves [create, activate]")
+@temper.statement("permit role(owner) on Account moves [create]")
+@temper.statement("permit role(owner) on Item moves [create, archive]")
+@temper.statement("permit role(owner) on Pool read *")
+@temper.statement("permit role(owner) on Account read *")
+@temper.statement("permit role(owner) on Item read *")
+
+pub enum PoolStatus { Pending, Active, Retired }
+pub enum AccountStatus { Open, Closed }
+pub enum ItemStatus { Live, Archived }
+
+@derive(temper.Entity)
+pub struct Pool {
+    pub status: PoolStatus,
+    pub capacity: i64 where 100..=1000,
+}
+
+@derive(temper.Entity)
+pub struct Account {
+    pub status: AccountStatus,
+    pub tier: i64 where 100..=1000,
+}
+
+@derive(temper.Entity)
+pub struct Item {
+    pub status: ItemStatus,
+    pub pool: temper.Id<Pool>,
+    pub acct: temper.Id<Account>,
+    pub label: String,
+    pub weight: i64,
+    pub note: String,
+}
+
+@derive(temper.Transitions)
+impl Pool {
+    @temper.action
+    pub fn create(capacity: i64) -> Pool {
+        if capacity < 100 || capacity > 1000 {
+            fail "Capacity out of range."
+        }
+        Pool { status: PoolStatus.Pending, capacity: capacity }
+    }
+
+    @temper.action
+    pub fn activate(mut self) {
+        if self.status != PoolStatus.Pending {
+            fail "Pool must be pending."
+        }
+        self.status = PoolStatus.Active
+    }
+}
+
+@derive(temper.Transitions)
+impl Account {
+    @temper.action
+    pub fn create(tier: i64) -> Account {
+        if tier < 100 || tier > 1000 {
+            fail "Tier out of range."
+        }
+        Account { status: AccountStatus.Open, tier: tier }
+    }
+}
+
+@derive(temper.Transitions)
+impl Item {
+    @temper.invariant(name: "positive_weight", message: "Weight must be positive.")
+    pub fn inv_positive_weight(self) -> bool {
+        self.weight >= 10
+    }
+
+    @temper.action
+    pub fn create(pool: Pool, acct: Account, label: String, weight: i64, note: String) -> Item {
+        if pool.status != PoolStatus.Active {
+            fail "Pool must be active."
+        }
+        if acct.status != AccountStatus.Open {
+            fail "Account must be open."
+        }
+        if label == "" {
+            fail "Label is required."
+        }
+        if weight < 10 || weight > pool.capacity {
+            fail "Weight out of pool capacity."
+        }
+        if acct.tier < 100 {
+            fail "Tier too low."
+        }
+        Item {
+            status: ItemStatus.Live,
+            pool: pool.id,
+            acct: acct.id,
+            label: label,
+            weight: weight,
+            note: note,
+        }
+    }
+
+    @temper.action
+    pub fn archive(mut self) {
+        if self.status != ItemStatus.Live {
+            fail "Item must be live."
+        }
+        self.status = ItemStatus.Archived
+    }
+}
+"#
+
+test "SMT spawn_obligation proves status-dependent invariant on spawned entity and refutes broken spawn status" {
+    provide { std.sys.Host } {
+        let proofs = rule_proofs(SPAWN_STATUS_INV_SPEC, cvc5())
+        assert proofs.len() == 1
+        assert proofs[0].name == "inv_running_has_handle"
+        // Obligations: Worker.create + Worker.start + Account.create(spawn Worker) = 3 proved obligations!
+        assert proofs[0].verdict is .ProvedUnbounded { obligations_proved: 3, .. }
+
+        let broken = SPAWN_STATUS_INV_SPEC.replace("            status: WorkerStatus.Idle,\n", "            status: WorkerStatus.Running,\n")
+        let broken_proofs = rule_proofs(broken, cvc5())
+        assert broken_proofs.len() == 1
+        assert broken_proofs[0].verdict is .Counterexample { move_name, .. } && move_name == "Account.create(spawn Worker)"
+    }
+}
+
+test "BFS explores multi-entity-param first move referencing entities with non-zero lower-bound ranges" {
+    provide { std.sys.Host } {
+        let .Some(app) = parsed(MULTI_PARAM_BOUNDED_SPEC) else { return }
+        let admitted = match move admit_app(app, AdmitConfig.default()) {
+            .Ok(a) => a,
+            .Err(e) => { std.test.fail_msg("expected bounded multi-param spec to admit, got: ${std.text.show(e)}"); return },
+        }
+        let .Some(item_proof) = admitted.proofs.find({ p => p.record_name == "Item" }) else {
+            std.test.fail_msg("missing Item proof")
+            return
+        }
+        assert item_proof.states_explored > 0
+        assert item_proof.reachable_moves.contains("create")
+        assert item_proof.reachable_moves.contains("archive")
+        assert item_proof.reachable_statuses.contains("Live")
+        assert item_proof.reachable_statuses.contains("Archived")
+        assert !admitted.advisories.any({ a => a.contains("opened a record") })
+    }
+}
